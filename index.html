@@ -6007,7 +6007,7 @@
     // _isPublicView は後で宣言されるので、起動直後の renderAll では参照できない（その時は公開ビューではない扱い）
     let publicView = false;
     try { publicView = _isPublicView; } catch (e) { /* 宣言前 */ }
-    if (publicView) return false;
+    if (publicView || isArchiveView()) return false;
     const today = new Date(); today.setHours(0, 0, 0, 0);
     let changed = false;
     (state.weeks || []).forEach((w, wi) => {
@@ -6020,6 +6020,51 @@
       if (w.planTodoIds.length) changed = true;
     });
     return changed;
+  }
+  // 期間と週の並びがずれているデータ（年またぎ対応前に期間だけ変わった等）を、開いた時に期間に合わせる
+  // - 同じ「○月○週」の週は中身を残して並べ直す。足りない週はルーティン入りで追加
+  // - 前の期の週しか残っていない（月が1つも重ならない）場合は、その週を「過去の期」に自動保存してから作り直す
+  function isArchiveView() {
+    try { return !!viewingArchiveId; } catch (e) { return false; }  // 起動直後は宣言前
+  }
+  function alignWeeksToPeriod() {
+    if (isArchiveView()) return false;  // 過去の期を見ている時は触らない
+    const parsed = parsePeriod(state.period);
+    if (!parsed || !Array.isArray(state.weeks)) return false;
+    const labels = generateWeekLabels(parsed.year, parsed.months);
+    const cur = state.weeks.map(w => w.week);
+    if (cur.length === labels.length && cur.every((l, i) => l === labels[i])) return false;
+    const keyOf = l => { const p = parseWeekLabel(l); return p ? `${p.month}-${p.weekIdx}` : ''; };
+    const curMonths = new Set(cur.map(l => (parseWeekLabel(l) || {}).month).filter(Boolean));
+    const overlap = parsed.months.some(m => curMonths.has(m));
+    if (!overlap && curMonths.size) {
+      const ms = [...curMonths];
+      const oldLabel = `${state.periodYear || parsed.year}年${ms[0]}-${ms[ms.length - 1]}月（自動保存）`;
+      state.archives = state.archives || [];
+      state.archives.push({
+        id: 'arc-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        period: oldLabel, archivedAt: Date.now(),
+        snapshot: {
+          period: oldLabel, periodYear: state.periodYear, periodStartMonth: ms[0], periodEndMonth: ms[ms.length - 1],
+          annualGoal: JSON.parse(JSON.stringify(state.annualGoal || defaultGoal())),
+          goals: JSON.parse(JSON.stringify(state.goals)),
+          todos: JSON.parse(JSON.stringify(state.todos)),
+          weeks: JSON.parse(JSON.stringify(state.weeks)),
+          results: JSON.parse(JSON.stringify(state.results)),
+        },
+      });
+      state.weeks = [];
+    }
+    const byKey = {};
+    state.weeks.forEach(w => { const k = keyOf(w.week); if (k && !byKey[k]) byKey[k] = w; });
+    state.weeks = labels.map((label, wi) => {
+      const old = byKey[keyOf(label)];
+      if (old) { old.week = label; return old; }
+      const w = { week: label, planTodoIds: [], kpiOrder: [1,2,3], planNote: '', done: '', review: '' };
+      fillRoutinesForWeek(w, wi);
+      return w;
+    });
+    return true;
   }
   function syncWeeksWithPeriod() {
     const parsed = parsePeriod(state.period);
@@ -6115,11 +6160,18 @@
     if (periodDisp) periodDisp.textContent = '期間：' + (formatPeriodDisplay(state.period) || '—');
     renderKpiCards();
     renderTodos();
+    const aligned = alignWeeksToPeriod();
     fillRoutinesIntoEmptyUpcomingWeeks();
     renderWeeks();
     renderResults();
     updateArchiveSelect();
     autoResizeAll();
+    // 自分のシートを開いた時だけ、並べ直した週を保存する（上長が閲覧しただけでは書き換えない）
+    if (aligned) {
+      let own = false;
+      try { own = !!currentDocId && viewingDocId === currentDocId && !viewingArchiveId; } catch (e) { /* 起動直後 */ }
+      if (own) save();
+    }
     applyReadonlyToInputs();
   }
 
@@ -7387,6 +7439,27 @@
   $('login-email').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') loginWithEmail();
   });
+
+  // LINE・Instagram などアプリ内ブラウザでは Google がログインを拒否する（403 disallowed_useragent）
+  //   LINE は ?openExternalBrowser=1 を付けると Safari / Chrome で開き直せるので自動で付け直す
+  //   それ以外のアプリ内ブラウザは、Safari / Chrome で開くよう案内を出す
+  (function guardInAppBrowser() {
+    const ua = navigator.userAgent || '';
+    const inLine = / Line\//i.test(ua);
+    const inApp = inLine || /Instagram|FBAN|FBAV|FB_IAB|Twitter|KAKAOTALK/i.test(ua);
+    if (!inApp) return;
+    const params = new URLSearchParams(location.search);
+    if (inLine && params.get('openExternalBrowser') !== '1') {
+      params.set('openExternalBrowser', '1');
+      location.replace(location.pathname + '?' + params.toString() + location.hash);
+      return;
+    }
+    const m = $('login-msg');
+    if (m) {
+      m.innerHTML = '⚠️ アプリ内のブラウザでは Googleログインができません。<br>右上（または右下）のメニューから「Safariで開く」「Chromeで開く」「ブラウザで開く」を選んでください。';
+      m.className = 'login-msg show error';
+    }
+  })();
 
   async function loginWithGoogle() {
     const btn = $('login-google');
